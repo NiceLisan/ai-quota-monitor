@@ -195,6 +195,9 @@ impl AppRuntime {
                 Some(Ok(fresh)) => {
                     if let Some(cb) = &circuit {
                         let mut guard = cb.lock().await;
+                        if is_manual {
+                            guard.reset();
+                        }
                         if !guard.is_open() {
                             guard.record_success();
                         }

@@ -9,7 +9,8 @@ use regex::Regex;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -34,7 +35,7 @@ const FIVE_HOUR_MAX_SECS: i64 = 18_900;
 /// Unix epoch sentinel (`1970-01-01T00:00:00Z`) represents an unstarted/standby bucket.
 const UNSTARTED_EPOCH_CUTOFF: i64 = 86_400;
 const MAX_RECURSIVE_DEPTH: usize = 5;
-const DIAG_MAX_DEPTH: usize = 4;
+const DIAG_MAX_DEPTH: usize = 6;
 const DIAG_MAX_KEYS: usize = 24;
 const DIAG_MAX_ARRAY_ITEMS: usize = 2;
 
@@ -114,134 +115,306 @@ pub trait AntigravityEndpointDiscoverer: Send + Sync {
 #[derive(Default)]
 pub struct SystemAntigravityDiscoverer;
 
-impl AntigravityEndpointDiscoverer for SystemAntigravityDiscoverer {
-    #[cfg(windows)]
-    fn discover_all(&self, preferred: PreferredHost) -> Vec<AntigravityEndpoint> {
-        use std::collections::BTreeMap;
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let Ok(ps_out) = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "Get-CimInstance Win32_Process -Filter \"Name='language_server.exe' OR Name='language_server_windows_x64.exe'\" | Select-Object ProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        else {
-            return Vec::new();
-        };
-
-        if !ps_out.status.success() {
-            return Vec::new();
+/// Reads Antigravity Desktop App 2.0 (`v2.34+`) service discovery JSON files
+/// from `~/.gemini/antigravity/daemon/*.json` in strictly read-only mode, newest first.
+pub fn discover_from_daemon_dir(dir: &Path) -> Vec<AntigravityEndpoint> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
         }
-        let raw_json = String::from_utf8_lossy(&ps_out.stdout);
-        let trimmed = raw_json.trim();
-        if trimmed.is_empty() {
-            return Vec::new();
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        if !is_json {
+            continue;
         }
-
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            return Vec::new();
-        };
-        let items: Vec<&Value> = if let Some(arr) = val.as_array() {
-            arr.iter().collect()
-        } else {
-            vec![&val]
-        };
-
-        let Ok(csrf_re) = Regex::new(r"--csrf_token(?:=|\s+)([^\s]+)") else {
-            return Vec::new();
-        };
-        let Ok(https_port_re) = Regex::new(r"--(?:https_server_port|server_port)(?:=|\s+)(\d+)")
-        else {
-            return Vec::new();
-        };
-        let Ok(generic_port_re) = Regex::new(r"--port(?:=|\s+)(\d+)") else {
-            return Vec::new();
-        };
-        let Ok(ext_port_re) = Regex::new(r"--extension_server_port(?:=|\s+)(\d+)") else {
-            return Vec::new();
-        };
-
-        let mut ranked_candidates: Vec<(u8, u8, AntigravityEndpoint)> = Vec::new();
-        for item in items {
-            let Some(pid) = item.get("ProcessId").and_then(Value::as_u64) else {
-                continue;
-            };
-            let pid = pid as u32;
-            let name = item.get("Name").and_then(Value::as_str).unwrap_or("");
-            let cmdline = item
-                .get("CommandLine")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let host_kind = if name.eq_ignore_ascii_case("language_server_windows_x64.exe") {
-                PreferredHost::Ide
-            } else {
-                PreferredHost::DesktopApp
-            };
-            let Some(cap) = csrf_re.captures(cmdline) else {
-                continue;
-            };
-            let token = Zeroizing::new(cap[1].trim_matches('"').to_string());
-
-            let mut port_ranks: BTreeMap<u16, u8> = BTreeMap::new();
-            for cap in https_port_re.captures_iter(cmdline) {
-                if let Ok(port) = cap[1].parse::<u16>() {
-                    if port > 0 {
-                        port_ranks.insert(port, 0);
-                    }
-                }
-            }
-            for port in find_loopback_ports_for_pid(pid) {
-                port_ranks.entry(port).or_insert(1);
-            }
-            for cap in generic_port_re.captures_iter(cmdline) {
-                if let Ok(port) = cap[1].parse::<u16>() {
-                    if port > 0 {
-                        port_ranks.entry(port).or_insert(1);
-                    }
-                }
-            }
-            for cap in ext_port_re.captures_iter(cmdline) {
-                if let Ok(port) = cap[1].parse::<u16>() {
-                    if port > 0 {
-                        port_ranks.entry(port).or_insert(2);
-                    }
-                }
-            }
-
-            let host_rank = match (preferred, host_kind) {
-                (PreferredHost::DesktopApp, PreferredHost::DesktopApp) => 0,
-                (PreferredHost::Ide, PreferredHost::Ide) => 0,
-                (PreferredHost::Auto, PreferredHost::DesktopApp) => 0,
-                _ => 1,
-            };
-
-            for (port, port_rank) in port_ranks {
-                ranked_candidates.push((
-                    host_rank,
-                    port_rank,
-                    AntigravityEndpoint {
-                        pid,
-                        port,
-                        use_tls: true,
-                        host_kind,
-                        csrf_token: token.clone(),
-                    },
-                ));
-            }
-        }
-
-        ranked_candidates
-            .sort_by_key(|(host_rank, port_rank, ep)| (*host_rank, *port_rank, ep.port));
-        ranked_candidates.into_iter().map(|(_, _, ep)| ep).collect()
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let name_lower = entry.file_name().to_string_lossy().to_lowercase();
+        files.push((mtime, name_lower, path));
     }
 
-    #[cfg(not(windows))]
-    fn discover_all(&self, _preferred: PreferredHost) -> Vec<AntigravityEndpoint> {
-        Vec::new()
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut endpoints = Vec::new();
+    for (_mtime, name_lower, path) in files {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(token_raw) = get_str_any(&val, &["csrfToken", "csrf_token", "token"]) else {
+            continue;
+        };
+        let token_trimmed = token_raw.trim();
+        if token_trimmed.is_empty() {
+            continue;
+        }
+        let token = Zeroizing::new(token_trimmed.to_string());
+        let pid = get_val_any(&val, &["pid", "processId", "process_id"])
+            .and_then(parse_i64_val)
+            .and_then(|p| u32::try_from(p).ok())
+            .unwrap_or(0);
+        let host_kind = if name_lower.contains("ide") {
+            PreferredHost::Ide
+        } else {
+            PreferredHost::DesktopApp
+        };
+
+        let mut added_explicit = false;
+        if let Some(port) = get_val_any(&val, &["httpsPort", "https_port"])
+            .and_then(parse_i64_val)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+        {
+            endpoints.push(AntigravityEndpoint {
+                pid,
+                port,
+                use_tls: true,
+                host_kind,
+                csrf_token: token.clone(),
+            });
+            added_explicit = true;
+        }
+        if let Some(port) = get_val_any(&val, &["httpPort", "http_port"])
+            .and_then(parse_i64_val)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+        {
+            endpoints.push(AntigravityEndpoint {
+                pid,
+                port,
+                use_tls: false,
+                host_kind,
+                csrf_token: token.clone(),
+            });
+            added_explicit = true;
+        }
+
+        if !added_explicit {
+            if let Some(port) = val
+                .get("port")
+                .and_then(parse_i64_val)
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
+            {
+                endpoints.push(AntigravityEndpoint {
+                    pid,
+                    port,
+                    use_tls: false,
+                    host_kind,
+                    csrf_token: token.clone(),
+                });
+            } else if let Some(addr) = val.get("address").and_then(Value::as_str) {
+                let trimmed = addr.trim();
+                let port_str = trimmed
+                    .strip_prefix("127.0.0.1:")
+                    .or_else(|| trimmed.strip_prefix("localhost:"));
+                if let Some(port) = port_str
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .filter(|&p| p > 0)
+                {
+                    endpoints.push(AntigravityEndpoint {
+                        pid,
+                        port,
+                        use_tls: false,
+                        host_kind,
+                        csrf_token: token,
+                    });
+                }
+            }
+        }
+    }
+    endpoints
+}
+
+/// Extracts prioritized LanguageServer RPC ports from process command line & netstat,
+/// strictly excluding `--extension_server_port` (which rejects LanguageServer RPCs with 403).
+#[cfg(any(windows, test))]
+fn extract_cmdline_ports(cmdline: &str, netstat_ports: &[u16]) -> Vec<(u8, u16)> {
+    use std::collections::BTreeMap;
+
+    let Ok(https_port_re) = Regex::new(r"--(?:https_server_port|server_port)(?:=|\s+)(\d+)") else {
+        return Vec::new();
+    };
+    let Ok(generic_port_re) = Regex::new(r"--port(?:=|\s+)(\d+)") else {
+        return Vec::new();
+    };
+    let Ok(ext_port_re) = Regex::new(r"--extension_server_port(?:=|\s+)(\d+)") else {
+        return Vec::new();
+    };
+
+    let mut excluded: HashSet<u16> = HashSet::new();
+    for cap in ext_port_re.captures_iter(cmdline) {
+        if let Ok(port) = cap[1].parse::<u16>() {
+            if port > 0 {
+                excluded.insert(port);
+            }
+        }
+    }
+
+    let mut port_ranks: BTreeMap<u16, u8> = BTreeMap::new();
+    for cap in https_port_re.captures_iter(cmdline) {
+        if let Ok(port) = cap[1].parse::<u16>() {
+            if port > 0 && !excluded.contains(&port) {
+                port_ranks.insert(port, 0);
+            }
+        }
+    }
+    for &port in netstat_ports {
+        if port > 0 && !excluded.contains(&port) {
+            port_ranks.entry(port).or_insert(1);
+        }
+    }
+    for cap in generic_port_re.captures_iter(cmdline) {
+        if let Ok(port) = cap[1].parse::<u16>() {
+            if port > 0 && !excluded.contains(&port) {
+                port_ranks.entry(port).or_insert(1);
+            }
+        }
+    }
+
+    let mut out: Vec<(u8, u16)> = port_ranks
+        .into_iter()
+        .map(|(port, rank)| (rank, port))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn host_preference_rank(preferred: PreferredHost, host_kind: PreferredHost) -> u8 {
+    match (preferred, host_kind) {
+        (PreferredHost::DesktopApp, PreferredHost::DesktopApp) => 0,
+        (PreferredHost::Ide, PreferredHost::Ide) => 0,
+        (PreferredHost::Auto, PreferredHost::DesktopApp) => 0,
+        _ => 1,
+    }
+}
+
+#[cfg(windows)]
+fn discover_windows_process_endpoints(
+    preferred: PreferredHost,
+) -> Vec<(u8, u8, usize, u16, AntigravityEndpoint)> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let Ok(ps_out) = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Get-CimInstance Win32_Process -Filter \"Name='language_server.exe' OR Name='language_server_windows_x64.exe'\" | Select-Object ProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+
+    if !ps_out.status.success() {
+        return Vec::new();
+    }
+    let raw_json = String::from_utf8_lossy(&ps_out.stdout);
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    let items: Vec<&Value> = if let Some(arr) = val.as_array() {
+        arr.iter().collect()
+    } else {
+        vec![&val]
+    };
+
+    let Ok(csrf_re) = Regex::new(r"--csrf_token(?:=|\s+)([^\s]+)") else {
+        return Vec::new();
+    };
+
+    let mut ranked = Vec::new();
+    for item in items {
+        let Some(pid) = item.get("ProcessId").and_then(Value::as_u64) else {
+            continue;
+        };
+        let pid = pid as u32;
+        let name = item.get("Name").and_then(Value::as_str).unwrap_or("");
+        let cmdline = item
+            .get("CommandLine")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let host_kind = if name.eq_ignore_ascii_case("language_server_windows_x64.exe") {
+            PreferredHost::Ide
+        } else {
+            PreferredHost::DesktopApp
+        };
+        let Some(cap) = csrf_re.captures(cmdline) else {
+            continue;
+        };
+        let token = Zeroizing::new(cap[1].trim_matches('"').to_string());
+        let netstat_ports = find_loopback_ports_for_pid(pid);
+        let host_rank = host_preference_rank(preferred, host_kind);
+
+        for (port_rank, port) in extract_cmdline_ports(cmdline, &netstat_ports) {
+            ranked.push((
+                host_rank,
+                1u8,
+                usize::from(port_rank),
+                port,
+                AntigravityEndpoint {
+                    pid,
+                    port,
+                    use_tls: true,
+                    host_kind,
+                    csrf_token: token.clone(),
+                },
+            ));
+        }
+    }
+    ranked
+}
+
+impl AntigravityEndpointDiscoverer for SystemAntigravityDiscoverer {
+    fn discover_all(&self, preferred: PreferredHost) -> Vec<AntigravityEndpoint> {
+        let mut ranked: Vec<(u8, u8, usize, u16, AntigravityEndpoint)> = Vec::new();
+
+        if let Some(home) = dirs::home_dir() {
+            let daemon_dir = home.join(".gemini").join("antigravity").join("daemon");
+            for (idx, ep) in discover_from_daemon_dir(&daemon_dir)
+                .into_iter()
+                .enumerate()
+            {
+                let host_rank = host_preference_rank(preferred, ep.host_kind);
+                ranked.push((host_rank, 0u8, idx, ep.port, ep));
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            ranked.extend(discover_windows_process_endpoints(preferred));
+        }
+
+        ranked.sort_by_key(|(host_rank, source_rank, order_rank, port, _)| {
+            (*host_rank, *source_rank, *order_rank, *port)
+        });
+
+        let mut seen: HashSet<(u16, bool)> = HashSet::new();
+        let mut deduped = Vec::with_capacity(ranked.len());
+        for (_, _, _, _, ep) in ranked {
+            if seen.insert((ep.port, ep.use_tls)) {
+                deduped.push(ep);
+            }
+        }
+        deduped
     }
 }
 
@@ -754,6 +927,8 @@ impl QuotaProvider for AntigravityProvider {
         let mut candidate_diags: Vec<CandidateDiag> = Vec::new();
         let mut best_fallback: Option<(AntigravityEndpoint, EndpointProbeOutcome)> = None;
         let mut skipped_pid_port: Option<(u32, u16)> = None;
+        let mut saw_auth_expired = false;
+        let mut saw_rate_limited = false;
 
         let cached = self.cached_endpoint.lock().ok().and_then(|g| g.clone());
         if let Some(ep) = cached {
@@ -786,16 +961,14 @@ impl QuotaProvider for AntigravityProvider {
                 }
                 Err((err @ (ProbeError::AuthExpired | ProbeError::RateLimited), diag)) => {
                     candidate_diags.push(*diag);
-                    self.write_diag_report(&build_diag_report(
-                        ctx.now_utc,
-                        preferred,
-                        1,
-                        candidate_diags,
-                        None,
-                        Some(err.error_code()),
-                        &[],
-                    ));
-                    return Err(err);
+                    if let Ok(mut g) = self.cached_endpoint.lock() {
+                        *g = None;
+                    }
+                    if matches!(err, ProbeError::AuthExpired) {
+                        saw_auth_expired = true;
+                    } else {
+                        saw_rate_limited = true;
+                    }
                 }
                 Err((_err, diag)) => {
                     candidate_diags.push(*diag);
@@ -830,18 +1003,23 @@ impl QuotaProvider for AntigravityProvider {
                 ));
                 return Ok(outcome.snapshot);
             }
+            let err = if saw_auth_expired {
+                ProbeError::AuthExpired
+            } else if saw_rate_limited {
+                ProbeError::RateLimited
+            } else {
+                ProbeError::ClientOffline("未检测到运行中的 Antigravity 服务".to_string())
+            };
             self.write_diag_report(&build_diag_report(
                 ctx.now_utc,
                 preferred,
                 0,
                 candidate_diags,
                 None,
-                Some("client_offline"),
+                Some(err.error_code()),
                 &[],
             ));
-            return Err(ProbeError::ClientOffline(
-                "未检测到运行中的 Antigravity 服务".to_string(),
-            ));
+            return Err(err);
         }
 
         let mut last_err = ProbeError::ClientOffline("未检测到可用的 Antigravity 回环端口".into());
@@ -886,16 +1064,12 @@ impl QuotaProvider for AntigravityProvider {
                 }
                 Err((err @ (ProbeError::AuthExpired | ProbeError::RateLimited), diag)) => {
                     candidate_diags.push(*diag);
-                    self.write_diag_report(&build_diag_report(
-                        ctx.now_utc,
-                        preferred,
-                        candidate_count,
-                        candidate_diags,
-                        None,
-                        Some(err.error_code()),
-                        &[],
-                    ));
-                    return Err(err);
+                    if matches!(err, ProbeError::AuthExpired) {
+                        saw_auth_expired = true;
+                    } else {
+                        saw_rate_limited = true;
+                    }
+                    last_err = err;
                 }
                 Err((err, diag)) => {
                     candidate_diags.push(*diag);
@@ -921,16 +1095,23 @@ impl QuotaProvider for AntigravityProvider {
             return Ok(outcome.snapshot);
         }
 
+        let final_err = if saw_auth_expired {
+            ProbeError::AuthExpired
+        } else if saw_rate_limited {
+            ProbeError::RateLimited
+        } else {
+            last_err
+        };
         self.write_diag_report(&build_diag_report(
             ctx.now_utc,
             preferred,
             candidate_count,
             candidate_diags,
             None,
-            Some(last_err.error_code()),
+            Some(final_err.error_code()),
             &[],
         ));
-        Err(last_err)
+        Err(final_err)
     }
 }
 
@@ -2333,5 +2514,152 @@ mod tests {
                 .unwrap_err(),
             ProbeError::Disabled
         );
+    }
+
+    #[test]
+    fn discovers_endpoints_from_daemon_json_files_newest_first() {
+        let dir = tempdir().unwrap();
+        let older_path = dir.path().join("hub_1000.json");
+        let newer_path = dir.path().join("hub_2000.json");
+        let invalid_path = dir.path().join("bad_addr.json");
+
+        std::fs::write(
+            &older_path,
+            r#"{"pid":101,"httpPort":41001,"csrfToken":"tok-old"}"#,
+        )
+        .unwrap();
+        // Ensure newer file has a strictly later mtime even on coarse filesystems.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(
+            &newer_path,
+            r#"{"pid":202,"httpsPort":42002,"httpPort":42001,"csrfToken":"tok-new"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &invalid_path,
+            r#"{"pid":303,"address":"192.168.1.9:5000","csrfToken":"tok-nonlocal"}"#,
+        )
+        .unwrap();
+
+        let eps = discover_from_daemon_dir(dir.path());
+        assert_eq!(eps.len(), 3);
+        assert_eq!(eps[0].pid, 202);
+        assert_eq!(eps[0].port, 42002);
+        assert!(eps[0].use_tls);
+        assert_eq!(eps[0].host_kind, PreferredHost::DesktopApp);
+        assert_eq!(eps[0].csrf_token.as_str(), "tok-new");
+
+        assert_eq!(eps[1].port, 42001);
+        assert!(!eps[1].use_tls);
+
+        assert_eq!(eps[2].pid, 101);
+        assert_eq!(eps[2].port, 41001);
+        assert!(!eps[2].use_tls);
+        assert_eq!(eps[2].csrf_token.as_str(), "tok-old");
+    }
+
+    #[test]
+    fn extract_cmdline_ports_excludes_extension_server_port() {
+        let cmdline = "language_server_windows_x64.exe --https_server_port=51001 --extension_server_port 51002 --port=51003 --csrf_token=abc";
+        let netstat = [51001, 51002, 51004];
+        let ports = extract_cmdline_ports(cmdline, &netstat);
+        assert_eq!(ports, vec![(0, 51001), (1, 51003), (1, 51004)]);
+    }
+
+    #[tokio::test]
+    async fn multi_candidate_ignores_403_on_auxiliary_port_when_working_candidate_exists() {
+        let now_utc = DateTime::parse_from_rfc3339("2026-12-29T03:38:00Z")
+            .unwrap()
+            .timestamp();
+        let fallback_status = r#"{
+            "userStatus": {
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        {"label": "Gemini Flash", "quotaInfo": {"remainingFraction": 1.0}},
+                        {"label": "Claude Sonnet", "quotaInfo": {"remainingFraction": 1.0}}
+                    ]
+                }
+            }
+        }"#
+        .to_string();
+        let authoritative_summary = r#"{
+            "response": {
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {"window": "WEEKLY", "remainingFraction": 0.95, "resetTime": "2026-12-29T12:29:00Z"},
+                            {"window": "FIVE_HOUR", "remainingFraction": 0.81, "resetTime": "2026-12-29T05:42:00Z"}
+                        ]
+                    }
+                ]
+            }
+        }"#
+        .to_string();
+
+        let (p_fallback, h_fallback) = spawn_mock_router(vec![
+            ("RetrieveUserQuotaSummary".into(), 404, "{}".into()),
+            ("GetUserStatus".into(), 200, fallback_status),
+        ])
+        .await;
+        let (p_forbidden, h_forbidden) = spawn_mock_router(vec![
+            ("RetrieveUserQuotaSummary".into(), 403, "{}".into()),
+            ("GetUserStatus".into(), 403, "{}".into()),
+        ])
+        .await;
+        let (p_auth, h_auth) = spawn_mock_router(vec![
+            (
+                "RetrieveUserQuotaSummary".into(),
+                200,
+                authoritative_summary,
+            ),
+            (
+                "GetUserStatus".into(),
+                200,
+                r#"{"userStatus":{"userTier":{"name":"Google AI Ultra"}}}"#.into(),
+            ),
+        ])
+        .await;
+
+        let make_ep = |pid, port, host_kind| AntigravityEndpoint {
+            pid,
+            port,
+            use_tls: false,
+            host_kind,
+            csrf_token: Zeroizing::new("mock-tok".into()),
+        };
+
+        // Subcase A: fallback (200) -> auxiliary port (403) -> authoritative (200)
+        let provider_a = AntigravityProvider::new(
+            true,
+            true,
+            PreferredHost::Auto,
+            Arc::new(StaticDiscoverer(vec![
+                make_ep(1, p_fallback, PreferredHost::Ide),
+                make_ep(2, p_forbidden, PreferredHost::Ide),
+                make_ep(3, p_auth, PreferredHost::DesktopApp),
+            ])),
+        );
+        let snap_a = provider_a.probe(&ProbeContext { now_utc }).await.unwrap();
+        assert_eq!(snap_a.source_label, SOURCE_LABEL_AUTHORITATIVE);
+        assert_eq!(snap_a.pools[0].remaining_percent, 81.0);
+        assert_eq!(snap_a.pools[1].remaining_percent, 95.0);
+
+        // Subcase B: fallback (200) -> auxiliary port (403) -> no authoritative endpoint
+        let provider_b = AntigravityProvider::new(
+            true,
+            true,
+            PreferredHost::Auto,
+            Arc::new(StaticDiscoverer(vec![
+                make_ep(1, p_fallback, PreferredHost::Ide),
+                make_ep(2, p_forbidden, PreferredHost::Ide),
+            ])),
+        );
+        let snap_b = provider_b.probe(&ProbeContext { now_utc }).await.unwrap();
+        assert_eq!(snap_b.source_label, SOURCE_LABEL_COMPAT);
+
+        h_fallback.abort();
+        h_forbidden.abort();
+        h_auth.abort();
     }
 }
