@@ -345,6 +345,35 @@ impl CodexAnchorExecutor {
             return Some(running);
         }
 
+        #[cfg(target_os = "macos")]
+        {
+            for fixed in [
+                "/opt/homebrew/bin/codex",
+                "/usr/local/bin/codex",
+                "/Applications/Codex.app/Contents/Resources/codex",
+            ] {
+                let p = PathBuf::from(fixed);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            if let Some(home) = dirs::home_dir() {
+                let npm_bin = home.join(".npm-global").join("bin").join("codex");
+                if npm_bin.is_file() {
+                    return Some(npm_bin);
+                }
+                let mac_bin_root = home
+                    .join("Library")
+                    .join("Application Support")
+                    .join("OpenAI")
+                    .join("Codex")
+                    .join("bin");
+                if let Some(newest) = find_newest_codex_in_dir(&mac_bin_root) {
+                    return Some(newest);
+                }
+            }
+        }
+
         if let Some(local_data) = dirs::data_local_dir() {
             let bin_root = local_data.join("OpenAI").join("Codex").join("bin");
             if let Some(newest) = find_newest_codex_in_dir(&bin_root) {
@@ -408,7 +437,7 @@ fn collect_codex_exes(dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {
         } else if path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("codex.exe"))
+            .is_some_and(|n| n.eq_ignore_ascii_case("codex.exe") || n == "codex")
         {
             let mtime = entry
                 .metadata()

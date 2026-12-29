@@ -263,6 +263,41 @@ fn primary_remaining_for_summary(provider: &ProviderSnapshot) -> Option<f32> {
     }
 }
 
+/// Formats compact live status for the macOS menu bar and tray tooltip
+/// (e.g. `G 81% · C 99% · 2h04m`).
+pub fn format_menu_bar_title(summary: &TaskbarSummary, now_utc: i64) -> String {
+    if summary.items.is_empty() {
+        return "AI 额度".to_string();
+    }
+
+    let mut parts: Vec<String> = summary
+        .items
+        .iter()
+        .map(|item| {
+            if item.auth_expired {
+                format!("{} !", item.short_label)
+            } else if let Some(pct) = item.remaining_percent {
+                format!("{} {:.0}%", item.short_label, pct.clamp(0.0, 100.0))
+            } else {
+                format!("{} --", item.short_label)
+            }
+        })
+        .collect();
+
+    if let Some(reset_ts) = summary.soonest_reset_at_utc {
+        let diff = reset_ts.saturating_sub(now_utc);
+        if diff > 0 {
+            parts.push(format_countdown_compact(diff));
+        }
+    }
+
+    if summary.kill_switch_active {
+        parts.push("⏸".to_string());
+    }
+
+    parts.join(" · ")
+}
+
 /// Formats compact duration matching the reference UI (`4h50m`, `6天0h`, `12m`, `<1m`).
 pub fn format_countdown_compact(remaining_secs: i64) -> String {
     if remaining_secs <= 0 {
@@ -411,5 +446,73 @@ mod tests {
         assert_eq!(format_countdown_compact(720), "12m");
         assert_eq!(format_countdown_compact(30), "<1m");
         assert_eq!(format_countdown_compact(0), "0m");
+    }
+
+    #[test]
+    fn menu_bar_title_formats_items_countdown_kill_switch_and_auth() {
+        let now = 1_798_500_000;
+        let empty = TaskbarSummary {
+            items: vec![],
+            soonest_reset_at_utc: None,
+            soonest_reset_pool_label: None,
+            kill_switch_active: false,
+            focused_provider: None,
+            generated_at_utc: now,
+        };
+        assert_eq!(format_menu_bar_title(&empty, now), "AI 额度");
+
+        let normal = TaskbarSummary {
+            items: vec![
+                TaskbarProviderItem {
+                    provider_id: ProviderId::Antigravity,
+                    short_label: "G".into(),
+                    remaining_percent: Some(81.2),
+                    degraded: false,
+                    auth_expired: false,
+                    is_focused: false,
+                },
+                TaskbarProviderItem {
+                    provider_id: ProviderId::Codex,
+                    short_label: "C".into(),
+                    remaining_percent: Some(99.0),
+                    degraded: false,
+                    auth_expired: false,
+                    is_focused: false,
+                },
+            ],
+            soonest_reset_at_utc: Some(now + 7_440),
+            soonest_reset_pool_label: Some("Gemini · 5h额度".into()),
+            kill_switch_active: false,
+            focused_provider: None,
+            generated_at_utc: now,
+        };
+        assert_eq!(format_menu_bar_title(&normal, now), "G 81% · C 99% · 2h04m");
+
+        let paused_auth = TaskbarSummary {
+            items: vec![
+                TaskbarProviderItem {
+                    provider_id: ProviderId::Antigravity,
+                    short_label: "G".into(),
+                    remaining_percent: Some(100.0),
+                    degraded: false,
+                    auth_expired: true,
+                    is_focused: false,
+                },
+                TaskbarProviderItem {
+                    provider_id: ProviderId::Codex,
+                    short_label: "C".into(),
+                    remaining_percent: None,
+                    degraded: true,
+                    auth_expired: false,
+                    is_focused: false,
+                },
+            ],
+            soonest_reset_at_utc: Some(now - 5),
+            soonest_reset_pool_label: None,
+            kill_switch_active: true,
+            focused_provider: None,
+            generated_at_utc: now,
+        };
+        assert_eq!(format_menu_bar_title(&paused_auth, now), "G ! · C -- · ⏸");
     }
 }

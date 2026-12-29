@@ -1,4 +1,8 @@
 <script setup lang="ts">
+const isMac =
+  typeof navigator !== "undefined" &&
+  /mac/i.test(navigator.platform || navigator.userAgent);
+
 defineProps<{
   autoStart: boolean;
   refreshIntervalMinutes: number;
@@ -27,7 +31,7 @@ function onIntervalChange(ev: Event) {
         class="h-3.5 w-3.5 rounded accent-[var(--brand-gemini)]"
         @change="emit('toggleAutoStart', ($event.target as HTMLInputElement).checked)"
       />
-      <span>开机自启</span>
+      <span>{{ isMac ? "登录自启" : "开机自启" }}</span>
     </label>
 
     <div class="flex items-center gap-1.5 text-[var(--text-secondary)]">

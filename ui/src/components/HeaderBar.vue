@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { startPopupDragging } from "../lib/api";
 
+const isMac =
+  typeof navigator !== "undefined" &&
+  /mac/i.test(navigator.platform || navigator.userAgent);
+
 defineProps<{
   subtitle: string;
   taskbarEnabled: boolean;
@@ -68,10 +72,11 @@ function onHeaderMouseDown(ev: MouseEvent) {
         "
         @click="emit('toggleTaskbar')"
       >
-        任务栏{{ taskbarEnabled ? "✓" : "" }}
+        {{ isMac ? "菜单栏" : "任务栏" }}{{ taskbarEnabled ? "✓" : "" }}
       </button>
 
       <button
+        v-if="!isMac"
         type="button"
         class="h-6 rounded-md px-1.5 text-[10.5px] font-medium transition-colors"
         :style="

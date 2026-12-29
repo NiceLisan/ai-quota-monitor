@@ -237,9 +237,9 @@ pub fn discover_from_daemon_dir(dir: &Path) -> Vec<AntigravityEndpoint> {
     endpoints
 }
 
-/// Extracts prioritized LanguageServer RPC ports from process command line & netstat,
+/// Extracts prioritized LanguageServer RPC ports from process command line & netstat/lsof,
 /// strictly excluding `--extension_server_port` (which rejects LanguageServer RPCs with 403).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn extract_cmdline_ports(cmdline: &str, netstat_ports: &[u16]) -> Vec<(u8, u16)> {
     use std::collections::BTreeMap;
 
@@ -383,6 +383,106 @@ fn discover_windows_process_endpoints(
     ranked
 }
 
+#[cfg(target_os = "macos")]
+fn find_macos_loopback_ports_for_pid(pid: u32) -> Vec<u16> {
+    let pid_str = pid.to_string();
+    let Ok(out) = std::process::Command::new("lsof")
+        .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", &pid_str])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut ports = Vec::new();
+    for line in text.lines() {
+        for token in line.split_whitespace() {
+            let port_str = token
+                .strip_prefix("127.0.0.1:")
+                .or_else(|| token.strip_prefix("localhost:"))
+                .or_else(|| token.strip_prefix("*:"));
+            if let Some(p_s) = port_str {
+                if let Ok(port) = p_s.parse::<u16>() {
+                    if port > 0 {
+                        ports.push(port);
+                    }
+                }
+            }
+        }
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+#[cfg(target_os = "macos")]
+fn discover_macos_process_endpoints(
+    preferred: PreferredHost,
+) -> Vec<(u8, u8, usize, u16, AntigravityEndpoint)> {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,args="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(csrf_re) = Regex::new(r"--csrf_token(?:=|\s+)([^\s]+)") else {
+        return Vec::new();
+    };
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut ranked = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.contains("language_server") || !trimmed.contains("--csrf_token") {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let Some(pid_s) = parts.next() else {
+            continue;
+        };
+        let Some(cmdline) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Ok(pid) = pid_s.parse::<u32>() else {
+            continue;
+        };
+        let Some(cap) = csrf_re.captures(cmdline) else {
+            continue;
+        };
+        let token = Zeroizing::new(cap[1].trim_matches('"').to_string());
+        let host_kind = if cmdline.contains("language_server_macos")
+            || cmdline.to_lowercase().contains("ide")
+        {
+            PreferredHost::Ide
+        } else {
+            PreferredHost::DesktopApp
+        };
+        let lsof_ports = find_macos_loopback_ports_for_pid(pid);
+        let host_rank = host_preference_rank(preferred, host_kind);
+        for (port_rank, port) in extract_cmdline_ports(cmdline, &lsof_ports) {
+            ranked.push((
+                host_rank,
+                1u8,
+                usize::from(port_rank),
+                port,
+                AntigravityEndpoint {
+                    pid,
+                    port,
+                    use_tls: true,
+                    host_kind,
+                    csrf_token: token.clone(),
+                },
+            ));
+        }
+    }
+    ranked
+}
+
 impl AntigravityEndpointDiscoverer for SystemAntigravityDiscoverer {
     fn discover_all(&self, preferred: PreferredHost) -> Vec<AntigravityEndpoint> {
         let mut ranked: Vec<(u8, u8, usize, u16, AntigravityEndpoint)> = Vec::new();
@@ -401,6 +501,11 @@ impl AntigravityEndpointDiscoverer for SystemAntigravityDiscoverer {
         #[cfg(windows)]
         {
             ranked.extend(discover_windows_process_endpoints(preferred));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            ranked.extend(discover_macos_process_endpoints(preferred));
         }
 
         ranked.sort_by_key(|(host_rank, source_rank, order_rank, port, _)| {

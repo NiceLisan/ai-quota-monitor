@@ -1,18 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use quota_core::{
-    classify_pool_state, AnchorAuditRecord, AnchorOrchestrator, AnchorOutcome, AppConfig,
-    DashboardState, DataPaths, JitterRange, PoolLifecycleState, ProviderCircuitBreaker, ProviderId,
-    ProviderSnapshot, QuotaPoolSnapshot, RefreshGate, SourceTier, StateStore, TaskbarSummary,
-    TokioSleeper,
+    classify_pool_state, format_menu_bar_title, AnchorAuditRecord, AnchorOrchestrator,
+    AnchorOutcome, AppConfig, DashboardState, DataPaths, JitterRange, PoolLifecycleState,
+    ProviderCircuitBreaker, ProviderId, ProviderSnapshot, QuotaPoolSnapshot, RefreshGate,
+    SourceTier, StateStore, TaskbarSummary, TokioSleeper,
 };
 use quota_providers::{
     AntigravityProvider, CodexAnchorExecutor, CodexProvider, CursorProvider, ProbeError,
     ProviderRegistry, SystemAntigravityDiscoverer, DEFAULT_PROBE_TIMEOUT,
 };
+#[cfg(windows)]
+use quota_win_surface::SurfaceEvent;
 use quota_win_surface::{
     compute_popup_position, is_autostart_enabled, self_check_direct2d, set_autostart, show_toast,
-    Rect, SurfaceCommand, SurfaceConfig, SurfaceEvent, SurfaceHandle,
+    Rect, SurfaceCommand, SurfaceConfig, SurfaceHandle,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,6 +29,7 @@ use tauri::{
 use tokio::sync::{Notify, RwLock};
 
 const POPUP_LABEL: &str = "main-popup";
+const TRAY_ID: &str = "main-tray";
 const POPUP_WIDTH: f64 = 348.0;
 const POPUP_HEIGHT: f64 = 580.0;
 const BLUR_DEBOUNCE_MS: u64 = 200;
@@ -100,6 +103,12 @@ impl AppRuntime {
                 handle.send(SurfaceCommand::UpdateSummary(st.taskbar_summary.clone()));
             }
         }
+        sync_tray_status(
+            app,
+            &st.taskbar_summary,
+            cfg.ui.taskbar_enabled,
+            chrono::Utc::now().timestamp(),
+        );
         if let Some(win) = app.get_webview_window(POPUP_LABEL) {
             if win.is_visible().unwrap_or(false) {
                 let _ = win.emit("state-updated", &st);
@@ -746,8 +755,91 @@ fn position_popup_window(win: &tauri::WebviewWindow, anchor: Option<Rect>) {
     let _ = win.set_position(PhysicalPosition::new(x, y));
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn position_popup_window(win: &tauri::WebviewWindow, anchor: Option<Rect>) {
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let pw = (POPUP_WIDTH * scale).round() as i32;
+    let ph = (POPUP_HEIGHT * scale).round() as i32;
+    let gap = (8.0 * scale).round() as i32;
+    let menu_bar_h = (28.0 * scale).round() as i32;
+
+    let mon = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten());
+    let (mon_x, mon_y, mon_w, mon_h) = if let Some(m) = mon {
+        let p = m.position();
+        let s = m.size();
+        (p.x, p.y, s.width as i32, s.height as i32)
+    } else {
+        (0, 0, 1440, 900)
+    };
+
+    let work_area = Rect::from_xywh(
+        mon_x,
+        mon_y + menu_bar_h,
+        mon_w,
+        (mon_h - menu_bar_h).max(100),
+    );
+    let anchor_rect = anchor.unwrap_or_else(|| {
+        let w = (28.0 * scale).round() as i32;
+        Rect::from_xywh(mon_x + mon_w - w - gap, mon_y, w, menu_bar_h)
+    });
+    let (x, y) = compute_popup_position(anchor_rect, work_area, pw, ph, gap);
+    let _ = win.set_position(PhysicalPosition::new(x, y));
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn position_popup_window(_win: &tauri::WebviewWindow, _anchor: Option<Rect>) {}
+
+fn tauri_rect_to_physical_rect(app: &AppHandle, rect: tauri::Rect) -> Option<Rect> {
+    let scale = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0);
+    let pos = rect.position.to_physical::<i32>(scale);
+    let size = rect.size.to_physical::<i32>(scale);
+    if size.width <= 0 && size.height <= 0 {
+        return None;
+    }
+    Some(Rect::from_xywh(pos.x, pos.y, size.width, size.height))
+}
+
+fn sync_tray_status(app: &AppHandle, summary: &TaskbarSummary, show_title: bool, now_utc: i64) {
+    let title = format_menu_bar_title(summary, now_utc);
+    let tooltip = format!("AI Quota Monitor · {title}");
+    let app_c = app.clone();
+    let _ = show_title;
+    let _ = app.run_on_main_thread(move || {
+        if let Some(tray) = app_c.tray_by_id(TRAY_ID) {
+            let _ = tray.set_tooltip(Some(&tooltip));
+            #[cfg(target_os = "macos")]
+            {
+                let _ = tray.set_title(if show_title {
+                    Some(title.as_str())
+                } else {
+                    None::<&str>
+                });
+            }
+        }
+    });
+}
+
+#[cfg(unix)]
+fn acquire_single_instance_lock(data_dir: &std::path::Path) -> Option<std::fs::File> {
+    let lock_path = data_dir.join("instance.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
 
 #[tauri::command]
 async fn get_dashboard_state(rt: State<'_, Arc<AppRuntime>>) -> Result<DashboardState, String> {
@@ -1034,6 +1126,11 @@ fn main() {
 
     let paths = DataPaths::resolve();
     let _ = paths.ensure_dirs();
+    #[cfg(unix)]
+    let _single_instance = match acquire_single_instance_lock(&paths.data_dir) {
+        Some(f) => f,
+        None => return,
+    };
     let config = AppConfig::load_or_default(&paths.config_file).unwrap_or_default();
     let store = Arc::new(StateStore::open(&paths.db_file).expect("open sqlite state.db"));
 
@@ -1152,7 +1249,15 @@ fn main() {
             move |app| {
                 let handle = app.handle().clone();
 
-                // Native System Tray Icon (lightweight fallback & context menu)
+                #[cfg(target_os = "macos")]
+                {
+                    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                    if config.general.auto_start {
+                        let _ = set_autostart(true);
+                    }
+                }
+
+                // Native System Tray Icon (lightweight fallback & context menu; primary menu bar surface on macOS)
                 let open_item = MenuItemBuilder::with_id("open", "打开主面板").build(app)?;
                 let refresh_item = MenuItemBuilder::with_id("refresh", "立即刷新").build(app)?;
                 let kill_item =
@@ -1162,9 +1267,10 @@ fn main() {
                     .items(&[&open_item, &refresh_item, &kill_item, &quit_item])
                     .build()?;
 
-                let _tray = TrayIconBuilder::new()
+                let _tray = TrayIconBuilder::with_id(TRAY_ID)
                     .icon(app.default_window_icon().unwrap().clone())
                     .tooltip("AI Quota Monitor")
+                    .show_menu_on_left_click(false)
                     .menu(&menu)
                     .on_menu_event({
                         let rt = Arc::clone(&rt);
@@ -1194,13 +1300,44 @@ fn main() {
                         if let TrayIconEvent::Click {
                             button: MouseButton::Left,
                             button_state: MouseButtonState::Up,
+                            rect,
                             ..
                         } = event
                         {
-                            toggle_or_open_popup(tray.app_handle(), None, false);
+                            let app_h = tray.app_handle();
+                            let anchor = tauri_rect_to_physical_rect(app_h, rect);
+                            toggle_or_open_popup(app_h, anchor, false);
                         }
                     })
                     .build(app)?;
+
+                sync_tray_status(
+                    &handle,
+                    &initial_summary,
+                    config.ui.taskbar_enabled,
+                    chrono::Utc::now().timestamp(),
+                );
+
+                #[cfg(target_os = "macos")]
+                {
+                    let rt_tray = Arc::clone(&rt);
+                    let app_tray = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            ticker.tick().await;
+                            let show_title = rt_tray.config.read().await.ui.taskbar_enabled;
+                            let summary = rt_tray.state.read().await.taskbar_summary.clone();
+                            sync_tray_status(
+                                &app_tray,
+                                &summary,
+                                show_title,
+                                chrono::Utc::now().timestamp(),
+                            );
+                        }
+                    });
+                }
 
                 // Native Win32 + Direct2D taskbar capsule & floating bar thread
                 #[cfg(windows)]

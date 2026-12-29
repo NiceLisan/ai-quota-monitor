@@ -3,6 +3,10 @@ import { computed, ref, watch } from "vue";
 import { cloneConfig, isDraftDirty } from "../lib/draft";
 import type { AppConfig } from "../lib/types";
 
+const isMac =
+  typeof navigator !== "undefined" &&
+  /mac/i.test(navigator.platform || navigator.userAgent);
+
 const props = defineProps<{
   config: AppConfig;
 }>();
@@ -61,7 +65,7 @@ function submit() {
 
       <!-- Appearance & Surface -->
       <section class="rounded-lg border border-[var(--border-card)] bg-[var(--bg-card)] p-2.5 space-y-2">
-        <h3 class="font-semibold text-[var(--text-primary)]">外观与任务栏</h3>
+        <h3 class="font-semibold text-[var(--text-primary)]">外观与状态栏</h3>
         <label class="flex items-center justify-between">
           <span class="text-[var(--text-secondary)]">主题</span>
           <select v-model="draft.general.theme" class="rounded bg-[var(--bg-control)] px-2 py-0.5 text-[var(--text-primary)]">
@@ -70,7 +74,7 @@ function submit() {
             <option value="system">跟随系统</option>
           </select>
         </label>
-        <label class="flex items-center justify-between">
+        <label v-if="!isMac" class="flex items-center justify-between">
           <span class="text-[var(--text-secondary)]">任务栏布局</span>
           <select v-model="draft.ui.taskbar_layout" class="rounded bg-[var(--bg-control)] px-2 py-0.5 text-[var(--text-primary)]">
             <option value="compact_2x2">紧凑双行 (2×2)</option>
@@ -78,7 +82,7 @@ function submit() {
             <option value="vertical">竖向任务栏</option>
           </select>
         </label>
-        <label class="flex items-center justify-between">
+        <label v-if="!isMac" class="flex items-center justify-between">
           <span class="text-[var(--text-secondary)]">任务栏水平偏移 (px)</span>
           <input
             v-model.number="draft.ui.taskbar_offset_x"
@@ -86,7 +90,7 @@ function submit() {
             class="w-20 rounded bg-[var(--bg-control)] px-2 py-0.5 text-right tabular-nums"
           />
         </label>
-        <label class="flex items-center justify-between">
+        <label v-if="!isMac" class="flex items-center justify-between">
           <span class="text-[var(--text-secondary)]">多显示器</span>
           <select v-model="draft.ui.taskbar_multi_monitor" class="rounded bg-[var(--bg-control)] px-2 py-0.5">
             <option value="primary_only">仅主屏</option>
@@ -97,7 +101,7 @@ function submit() {
           <span class="text-[var(--text-secondary)]">前台应用聚焦优先</span>
           <input v-model="draft.ui.focus_aware_priority" type="checkbox" class="accent-[var(--brand-gemini)]" />
         </label>
-        <label class="flex items-center justify-between">
+        <label v-if="!isMac" class="flex items-center justify-between">
           <span class="text-[var(--text-secondary)]">悬浮条全屏自动隐藏</span>
           <input v-model="draft.ui.floating_bar_hide_on_fullscreen" type="checkbox" class="accent-[var(--brand-gemini)]" />
         </label>
@@ -165,7 +169,7 @@ function submit() {
           <input v-model="draft.auto_anchor.codex.quiet_hours.end" type="time" class="rounded bg-[var(--bg-control)] px-2 py-0.5" />
         </div>
         <label class="flex items-center justify-between">
-          <span class="text-[var(--text-secondary)]">锚定结果 Windows 通知</span>
+          <span class="text-[var(--text-secondary)]">锚定结果系统通知</span>
           <input v-model="draft.auto_anchor.codex.notify_toast" type="checkbox" class="accent-[var(--brand-codex)]" />
         </label>
       </section>

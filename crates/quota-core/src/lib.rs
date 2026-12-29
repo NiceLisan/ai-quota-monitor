@@ -20,8 +20,9 @@ pub use geometry::{
     snap_to_edges, Rect, TaskbarOrientation,
 };
 pub use model::{
-    classify_pool_state, format_countdown_compact, DashboardState, PoolLifecycleState, ProviderId,
-    ProviderSnapshot, QuotaPoolSnapshot, SourceTier, TaskbarProviderItem, TaskbarSummary,
+    classify_pool_state, format_countdown_compact, format_menu_bar_title, DashboardState,
+    PoolLifecycleState, ProviderId, ProviderSnapshot, QuotaPoolSnapshot, SourceTier,
+    TaskbarProviderItem, TaskbarSummary,
 };
 pub use resilience::{ClockSkewTracker, ProviderCircuitBreaker, QuietHoursChecker, RefreshGate};
 pub use storage::{AnchorAuditRecord, LeaseStatus, ProviderHealthRecord, StateStore, StorageError};

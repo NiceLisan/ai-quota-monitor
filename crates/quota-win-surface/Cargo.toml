@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+dirs.workspace = true
 quota-core = { path = "../quota-core" }
 serde.workspace = true
 tracing.workspace = true

@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "ai-quota-monitor"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "chrono",
  "quota-core",
@@ -2510,7 +2510,7 @@ dependencies = [
 
 [[package]]
 name = "quota-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "quota-providers"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2546,8 +2546,9 @@ dependencies = [
 
 [[package]]
 name = "quota-win-surface"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
+ "dirs 5.0.1",
  "quota-core",
  "serde",
  "tracing",

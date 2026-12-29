@@ -1,0 +1,112 @@
+name: CI & macOS Release
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-test-package-macos:
+    name: Test, Build & Package (macOS Universal)
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Rust stable (Apple Silicon + Intel)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend typecheck
+        run: pnpm typecheck
+
+      - name: Frontend unit tests
+        run: pnpm test
+
+      - name: Frontend production build
+        run: pnpm build
+
+      - name: Rust formatting check
+        run: cargo fmt --all -- --check
+
+      - name: Rust Clippy strict check
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust unit & integration tests
+        run: cargo test --workspace --locked
+
+      - name: Build Tauri Universal macOS app bundle
+        run: pnpm tauri:build:macos
+
+      - name: Smoke-test compiled binary (--self-check)
+        run: |
+          BIN="target/universal-apple-darwin/release/ai-quota-monitor"
+          if [ ! -f "$BIN" ]; then
+            echo "Missing release binary: $BIN" >&2
+            exit 1
+          fi
+          rm -f target/self-check.json
+          "$BIN" --self-check --self-check-out target/self-check.json
+          cat target/self-check.json
+          node -e '
+            const fs = require("fs");
+            const j = JSON.parse(fs.readFileSync("target/self-check.json", "utf8"));
+            if (j.status !== "ok") throw new Error("status=" + j.status);
+            if (j.is_dev) throw new Error("Release binary must not run in dev mode");
+            if (!j.codex_ephemeral_default) throw new Error("codex_ephemeral_default must be true");
+            if (j.gemini_anchor_supported) throw new Error("gemini_anchor_supported must be false");
+            console.log("macOS self-check verified OK:", j.version);
+          '
+
+      - name: Package universal DMG, app ZIP & SHA256SUMS
+        run: bash ./scripts/package-macos.sh
+
+      - name: Upload downloadable build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AIQuotaMonitor-macos-universal-${{ github.ref_name }}-${{ github.run_number }}
+          path: dist-artifacts-macos/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist-artifacts-macos/*

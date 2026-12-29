@@ -2,6 +2,7 @@ pub use quota_core::geometry;
 
 #[cfg(windows)]
 pub mod autostart;
+pub mod macos;
 #[cfg(windows)]
 pub mod manager;
 #[cfg(windows)]
@@ -65,20 +66,31 @@ pub use renderer::self_check_direct2d;
 #[cfg(windows)]
 pub use toast::show_toast;
 
+#[cfg(target_os = "macos")]
+pub use macos::{is_autostart_enabled, set_autostart, show_toast};
+
+#[cfg(not(windows))]
+pub struct SurfaceHandle;
+
+#[cfg(not(windows))]
+impl SurfaceHandle {
+    pub fn send(&self, _cmd: SurfaceCommand) {}
+}
+
 #[cfg(not(windows))]
 pub fn self_check_direct2d() -> Result<String, String> {
     Ok("skipped-non-windows".to_string())
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn is_autostart_enabled() -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn set_autostart(_enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn show_toast(_title: &str, _body: &str) {}
