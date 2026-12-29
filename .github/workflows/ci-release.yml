@@ -86,6 +86,7 @@ jobs:
           Write-Host "self-check output: $out"
           $json = $out | ConvertFrom-Json
           if ($json.status -ne "ok") { throw "self-check reported status=$($json.status)" }
+          if ($json.is_dev) { throw "Release binary must not run in dev mode (custom-protocol missing)" }
           if (-not $json.codex_ephemeral_default) { throw "codex_ephemeral_default must be true" }
           if ($json.gemini_anchor_supported) { throw "gemini_anchor_supported must be false" }
 

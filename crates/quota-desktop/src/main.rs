@@ -561,6 +561,7 @@ fn toggle_or_open_popup(app: &AppHandle, anchor: Option<Rect>, force_open: bool)
         .inner_size(POPUP_WIDTH, POPUP_HEIGHT)
         .decorations(false)
         .transparent(true)
+        .background_color(tauri::window::Color(15, 21, 35, 255))
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
@@ -839,6 +840,13 @@ fn acquire_single_instance_mutex() -> Option<windows::Win32::Foundation::HANDLE>
 }
 
 fn run_self_check(out_file: Option<&str>) -> i32 {
+    if !cfg!(debug_assertions) && tauri::is_dev() {
+        emit_self_check(
+            "{\"status\":\"error\",\"stage\":\"dev_mode_in_release\"}",
+            out_file,
+        );
+        return 1;
+    }
     let temp = std::env::temp_dir().join(format!("ai-quota-self-check-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp);
     let paths = DataPaths::portable_in(temp.clone());
@@ -918,6 +926,7 @@ fn run_self_check(out_file: Option<&str>) -> i32 {
     let report = serde_json::json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
+        "is_dev": tauri::is_dev(),
         "direct2d": d2d_status,
         "codex_ephemeral_default": cfg.auto_anchor.codex.ephemeral_session,
         "codex_anchor_default_enabled": cfg.auto_anchor.codex.enabled,

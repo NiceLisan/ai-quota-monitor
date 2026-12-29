@@ -1,6 +1,6 @@
 {
   "name": "ai-quota-monitor",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "packageManager": "pnpm@10.18.2",
   "scripts": {
@@ -8,7 +8,7 @@
     "build": "pnpm --filter ai-quota-monitor-ui build",
     "typecheck": "pnpm --filter ai-quota-monitor-ui typecheck",
     "test": "pnpm --filter ai-quota-monitor-ui test",
-    "tauri:dev": "tauri dev --config crates/quota-desktop/tauri.conf.json",
+    "tauri:dev": "tauri dev --config crates/quota-desktop/tauri.conf.json --no-default-features",
     "tauri:build": "tauri build --config crates/quota-desktop/tauri.conf.json --bundles nsis,msi",
     "tauri:build:nsis": "tauri build --config crates/quota-desktop/tauri.conf.json --bundles nsis"
   },
