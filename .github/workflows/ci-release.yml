@@ -24,7 +24,7 @@ env:
 jobs:
   build-test-package:
     name: Test, Build & Package (Windows x64)
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 45
 
     steps:
@@ -67,7 +67,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Rust unit & integration tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked -- --test-threads=1 --nocapture
 
       - name: Build Tauri bundles (NSIS + MSI)
         run: pnpm tauri:build
