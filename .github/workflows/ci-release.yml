@@ -1,0 +1,109 @@
+name: CI & Windows Release
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-test-package:
+    name: Test, Build & Package (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend typecheck
+        run: pnpm typecheck
+
+      - name: Frontend unit tests
+        run: pnpm test
+
+      - name: Frontend production build
+        run: pnpm build
+
+      - name: Rust formatting check
+        run: cargo fmt --all -- --check
+
+      - name: Rust Clippy strict check
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust unit & integration tests
+        run: cargo test --workspace --locked
+
+      - name: Build Tauri bundles (NSIS + MSI)
+        run: pnpm tauri:build
+
+      - name: Smoke-test compiled binary (--self-check)
+        shell: pwsh
+        run: |
+          $exe = "target/release/ai-quota-monitor.exe"
+          if (-not (Test-Path $exe)) { throw "Missing release binary: $exe" }
+          $reportFile = "target/self-check.json"
+          if (Test-Path $reportFile) { Remove-Item $reportFile -Force }
+          $proc = Start-Process -FilePath $exe -ArgumentList "--self-check","--self-check-out",$reportFile -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) { throw "self-check failed with exit code $($proc.ExitCode)" }
+          if (-not (Test-Path $reportFile)) { throw "Missing self-check report: $reportFile" }
+          $out = Get-Content -Raw -Path $reportFile -Encoding UTF8
+          Write-Host "self-check output: $out"
+          $json = $out | ConvertFrom-Json
+          if ($json.status -ne "ok") { throw "self-check reported status=$($json.status)" }
+          if (-not $json.codex_ephemeral_default) { throw "codex_ephemeral_default must be true" }
+          if ($json.gemini_anchor_supported) { throw "gemini_anchor_supported must be false" }
+
+      - name: Package portable ZIP & SHA256SUMS
+        shell: pwsh
+        run: pwsh ./scripts/package-portable.ps1
+
+      - name: Upload downloadable build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AIQuotaMonitor-windows-x64-${{ github.ref_name }}-${{ github.run_number }}
+          path: dist-artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist-artifacts/*

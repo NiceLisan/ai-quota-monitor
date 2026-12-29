@@ -1,0 +1,39 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Frontend / Node
+node_modules/
+ui/node_modules/
+ui/dist/
+.pnpm-store/
+*.tsbuildinfo
+
+# Tauri generated / signing
+crates/quota-desktop/target/
+crates/quota-desktop/gen/
+*.sig
+
+# Local runtime state, secrets, logs & backups
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.log
+*.bak
+*.tmp
+.env
+.env.*
+!.env.example
+dist-artifacts/
+portable-staging/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
