@@ -1,5 +1,6 @@
 pub mod anchor;
 pub mod config;
+pub mod geometry;
 pub mod model;
 pub mod resilience;
 pub mod storage;
@@ -12,6 +13,11 @@ pub use config::{
     AlertThresholds, AntigravityConfig, AppConfig, AutoAnchorConfig, CodexAnchorConfig,
     CodexConfig, ConfigError, CursorConfig, DataPaths, GeneralConfig, MultiMonitorMode,
     PreferredHost, ProvidersConfig, QuietHoursConfig, TaskbarLayout, ThemeMode, UiConfig,
+};
+pub use geometry::{
+    compute_floating_rect_from_norm, compute_popup_position, compute_taskbar_capsule_rect,
+    detect_taskbar_orientation, dpi_scale_px, is_rect_covering_monitor, normalize_floating_pos,
+    snap_to_edges, Rect, TaskbarOrientation,
 };
 pub use model::{
     classify_pool_state, format_countdown_compact, DashboardState, PoolLifecycleState, ProviderId,

@@ -1,4 +1,4 @@
-pub mod geometry;
+pub use quota_core::geometry;
 
 #[cfg(windows)]
 pub mod autostart;
@@ -9,7 +9,7 @@ pub mod renderer;
 #[cfg(windows)]
 pub mod toast;
 
-pub use geometry::{
+pub use quota_core::geometry::{
     compute_floating_rect_from_norm, compute_popup_position, compute_taskbar_capsule_rect,
     detect_taskbar_orientation, dpi_scale_px, is_rect_covering_monitor, snap_to_edges, Rect,
     TaskbarOrientation,
