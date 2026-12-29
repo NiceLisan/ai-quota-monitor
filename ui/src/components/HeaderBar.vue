@@ -1,8 +1,11 @@
 <script setup lang="ts">
+import { startPopupDragging } from "../lib/api";
+
 defineProps<{
   subtitle: string;
   taskbarEnabled: boolean;
   floatingEnabled: boolean;
+  pinned: boolean;
   refreshCooldownSecs: number;
   isRefreshing: boolean;
 }>();
@@ -11,25 +14,39 @@ const emit = defineEmits<{
   refresh: [];
   toggleTaskbar: [];
   toggleFloating: [];
+  togglePin: [];
   openSettings: [];
 }>();
+
+function onHeaderMouseDown(ev: MouseEvent) {
+  const target = ev.target as HTMLElement | null;
+  if (target?.closest("button")) return;
+  void startPopupDragging();
+}
 </script>
 
 <template>
-  <header class="flex items-start justify-between gap-2 px-3.5 pt-3 pb-2.5">
-    <div class="min-w-0">
-      <h1 class="text-[15px] font-semibold leading-tight tracking-tight text-[var(--text-primary)]">
+  <header
+    data-tauri-drag-region
+    class="flex cursor-grab items-start justify-between gap-1.5 px-3 pt-3 pb-2.5 active:cursor-grabbing"
+    @mousedown.left="onHeaderMouseDown"
+  >
+    <div data-tauri-drag-region class="min-w-0 flex-1">
+      <h1
+        data-tauri-drag-region
+        class="text-[14.5px] font-semibold leading-tight tracking-tight text-[var(--text-primary)]"
+      >
         AI 额度监控
       </h1>
-      <p class="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]">
+      <p data-tauri-drag-region class="mt-0.5 truncate text-[10.5px] text-[var(--text-secondary)]">
         {{ subtitle }}
       </p>
     </div>
 
-    <div class="flex shrink-0 items-center gap-1.5">
+    <div class="flex shrink-0 items-center gap-1">
       <button
         type="button"
-        class="h-6 rounded-md px-2 text-[11px] font-medium transition-colors"
+        class="h-6 rounded-md px-1.5 text-[10.5px] font-medium transition-colors"
         :class="
           refreshCooldownSecs > 0 || isRefreshing
             ? 'cursor-not-allowed bg-[var(--bg-control)] text-[var(--text-muted)]'
@@ -43,7 +60,7 @@ const emit = defineEmits<{
 
       <button
         type="button"
-        class="h-6 rounded-md px-2 text-[11px] font-medium transition-colors"
+        class="h-6 rounded-md px-1.5 text-[10.5px] font-medium transition-colors"
         :style="
           taskbarEnabled
             ? { backgroundColor: 'rgba(78, 152, 255, 0.18)', color: 'var(--brand-gemini)' }
@@ -56,7 +73,7 @@ const emit = defineEmits<{
 
       <button
         type="button"
-        class="h-6 rounded-md px-2 text-[11px] font-medium transition-colors"
+        class="h-6 rounded-md px-1.5 text-[10.5px] font-medium transition-colors"
         :style="
           floatingEnabled
             ? { backgroundColor: 'rgba(46, 204, 143, 0.18)', color: 'var(--brand-codex-text)' }
@@ -65,6 +82,24 @@ const emit = defineEmits<{
         @click="emit('toggleFloating')"
       >
         悬浮条{{ floatingEnabled ? "✓" : "" }}
+      </button>
+
+      <button
+        type="button"
+        :title="pinned ? '取消固定（失焦自动收起）' : '固定窗口（可自由拖动置顶）'"
+        class="flex h-6 w-6 items-center justify-center rounded-md transition-colors"
+        :style="
+          pinned
+            ? { backgroundColor: 'rgba(78, 152, 255, 0.22)', color: 'var(--brand-gemini)' }
+            : { backgroundColor: 'var(--bg-control)', color: 'var(--text-secondary)' }
+        "
+        @click="emit('togglePin')"
+      >
+        <svg viewBox="0 0 20 20" class="h-3.5 w-3.5 fill-current">
+          <path
+            d="M10.707 2.293a1 1 0 00-1.414 0l-1.5 1.5a1 1 0 000 1.414l.293.293-2.5 2.5H4a1 1 0 00-.707 1.707l2.586 2.586-3.172 3.172a1 1 0 101.414 1.414l3.172-3.172 2.586 2.586A1 1 0 0011.586 15v-1.586l2.5-2.5.293.293a1 1 0 001.414 0l1.5-1.5a1 1 0 000-1.414l-6.586-6.586z"
+          />
+        </svg>
       </button>
 
       <button

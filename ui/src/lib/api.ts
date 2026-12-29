@@ -65,6 +65,22 @@ export async function getAuditLogs(limit = 30): Promise<AnchorAuditRecord[]> {
   return invoke<AnchorAuditRecord[]>("get_anchor_audit_logs", { limit });
 }
 
+export async function getPopupPinned(): Promise<boolean> {
+  if (!hasTauriRuntime()) return false;
+  return invoke<boolean>("get_popup_pinned");
+}
+
+export async function setPopupPinned(pinned: boolean): Promise<boolean> {
+  if (!hasTauriRuntime()) return pinned;
+  return invoke<boolean>("set_popup_pinned", { pinned });
+}
+
+export async function startPopupDragging(): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  await getCurrentWindow().startDragging();
+}
+
 export async function quitApp(): Promise<void> {
   if (!hasTauriRuntime()) return;
   return invoke("quit_app");

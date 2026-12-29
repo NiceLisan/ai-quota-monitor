@@ -35,6 +35,8 @@ struct PopupTracker {
     last_blur_at: Option<Instant>,
     idle_gen: u64,
     last_anchor_rect: Option<Rect>,
+    pinned: bool,
+    custom_pos: Option<(i32, i32)>,
 }
 
 struct AppRuntime {
@@ -523,7 +525,16 @@ fn toggle_or_open_popup(app: &AppHandle, anchor: Option<Rect>, force_open: bool)
                 return;
             }
         }
-        position_popup_window(&win, anchor);
+        let custom_pos = rt
+            .popup
+            .lock()
+            .ok()
+            .and_then(|p| if p.pinned { p.custom_pos } else { None });
+        if let Some((x, y)) = custom_pos {
+            let _ = win.set_position(PhysicalPosition::new(x, y));
+        } else {
+            position_popup_window(&win, anchor);
+        }
         if let Ok(mut p) = rt.popup.lock() {
             p.idle_gen = p.idle_gen.wrapping_add(1);
             if anchor.is_some() {
@@ -534,10 +545,14 @@ fn toggle_or_open_popup(app: &AppHandle, anchor: Option<Rect>, force_open: bool)
         let _ = win.set_focus();
         let app_clone = app.clone();
         tauri::async_runtime::spawn(async move {
-            app_clone
-                .state::<Arc<AppRuntime>>()
-                .sync_surface_and_ui(&app_clone)
-                .await;
+            let rt_c = app_clone.state::<Arc<AppRuntime>>();
+            let now = chrono::Utc::now().timestamp();
+            let last_refresh = rt_c.state.read().await.last_refresh_at_utc;
+            if last_refresh.is_none_or(|ts| now.saturating_sub(ts) >= 15) {
+                let _ = rt_c.run_refresh(&app_clone, false).await;
+            } else {
+                rt_c.sync_surface_and_ui(&app_clone).await;
+            }
         });
         return;
     }
@@ -572,14 +587,33 @@ fn toggle_or_open_popup(app: &AppHandle, anchor: Option<Rect>, force_open: bool)
     };
 
     apply_win11_rounded_corners(&win);
-    position_popup_window(&win, anchor);
+    let custom_pos = rt
+        .popup
+        .lock()
+        .ok()
+        .and_then(|p| if p.pinned { p.custom_pos } else { None });
+    if let Some((x, y)) = custom_pos {
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+    } else {
+        position_popup_window(&win, anchor);
+    }
 
     let app_for_ev = app.clone();
-    win.on_window_event(move |event| {
-        if let tauri::WindowEvent::Focused(false) = event {
+    win.on_window_event(move |event| match event {
+        tauri::WindowEvent::Focused(false) => {
             let rt = app_for_ev.state::<Arc<AppRuntime>>();
-            hide_popup(&app_for_ev, &rt);
+            let pinned = rt.popup.lock().ok().is_some_and(|p| p.pinned);
+            if !pinned {
+                hide_popup(&app_for_ev, &rt);
+            }
         }
+        tauri::WindowEvent::Moved(pos) => {
+            let rt = app_for_ev.state::<Arc<AppRuntime>>();
+            if let Ok(mut p) = rt.popup.lock() {
+                p.custom_pos = Some((pos.x, pos.y));
+            };
+        }
+        _ => {}
     });
 
     if let Ok(mut p) = rt.popup.lock() {
@@ -590,6 +624,15 @@ fn toggle_or_open_popup(app: &AppHandle, anchor: Option<Rect>, force_open: bool)
     }
     let _ = win.show();
     let _ = win.set_focus();
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let rt_c = app_clone.state::<Arc<AppRuntime>>();
+        let now = chrono::Utc::now().timestamp();
+        let last_refresh = rt_c.state.read().await.last_refresh_at_utc;
+        if last_refresh.is_none_or(|ts| now.saturating_sub(ts) >= 15) {
+            let _ = rt_c.run_refresh(&app_clone, false).await;
+        }
+    });
 }
 
 fn hide_popup(app: &AppHandle, rt: &Arc<AppRuntime>) {
@@ -601,6 +644,9 @@ fn hide_popup(app: &AppHandle, rt: &Arc<AppRuntime>) {
             return;
         };
         p.last_blur_at = Some(Instant::now());
+        if !p.pinned {
+            p.custom_pos = None;
+        }
         p.idle_gen = p.idle_gen.wrapping_add(1);
         p.idle_gen
     };
@@ -811,6 +857,22 @@ async fn get_anchor_audit_logs(
     rt.store
         .recent_audit_logs(limit.clamp(1, 200))
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_popup_pinned(rt: State<'_, Arc<AppRuntime>>) -> Result<bool, String> {
+    Ok(rt.popup.lock().ok().is_some_and(|p| p.pinned))
+}
+
+#[tauri::command]
+async fn set_popup_pinned(rt: State<'_, Arc<AppRuntime>>, pinned: bool) -> Result<bool, String> {
+    if let Ok(mut p) = rt.popup.lock() {
+        p.pinned = pinned;
+        if !pinned {
+            p.custom_pos = None;
+        }
+    }
+    Ok(pinned)
 }
 
 #[tauri::command]
@@ -1044,7 +1106,7 @@ fn main() {
         cursor,
         codex_executor,
         circuits,
-        refresh_gate: Arc::new(RefreshGate::new(30)),
+        refresh_gate: Arc::new(RefreshGate::new(10)),
         state: RwLock::new(initial_state),
         refresh_notify: Arc::new(Notify::new()),
         config_notify: Arc::new(Notify::new()),
@@ -1053,6 +1115,8 @@ fn main() {
             last_blur_at: None,
             idle_gen: 0,
             last_anchor_rect: None,
+            pinned: false,
+            custom_pos: None,
         }),
         allow_exit: AtomicBool::new(false),
         focused_provider: RwLock::new(None),
@@ -1073,6 +1137,8 @@ fn main() {
             set_kill_switch,
             reset_circuit_breaker,
             get_anchor_audit_logs,
+            get_popup_pinned,
+            set_popup_pinned,
             quit_app,
         ])
         .setup({

@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import {
   getAuditLogs,
   getConfig,
+  getPopupPinned,
   getState,
   onStateUpdated,
   quitApp,
@@ -10,6 +11,7 @@ import {
   saveConfig,
   setAutoStart,
   setKillSwitch,
+  setPopupPinned,
   setRefreshInterval,
   toggleFloatingBar,
   toggleTaskbar,
@@ -27,6 +29,7 @@ const state = ref<DashboardState | null>(null);
 const config = ref<AppConfig | null>(null);
 const showSettings = ref(false);
 const showAudit = ref(false);
+const pinned = ref(false);
 const auditLogs = ref<AnchorAuditRecord[]>([]);
 const nowSecs = ref(Math.floor(Date.now() / 1000));
 
@@ -65,6 +68,10 @@ async function handleToggleFloating() {
   config.value = await toggleFloatingBar(!config.value.ui.floating_bar_enabled);
 }
 
+async function handleTogglePin() {
+  pinned.value = await setPopupPinned(!pinned.value);
+}
+
 async function handleAutoStart(enabled: boolean) {
   config.value = await setAutoStart(enabled);
 }
@@ -99,9 +106,10 @@ async function handleQuit() {
 }
 
 onMounted(async () => {
-  const [st, cfg] = await Promise.all([getState(), getConfig()]);
+  const [st, cfg, isPinned] = await Promise.all([getState(), getConfig(), getPopupPinned()]);
   state.value = st;
   config.value = cfg;
+  pinned.value = isPinned;
   applyTheme(cfg.general.theme);
 
   unlisten = await onStateUpdated((next) => {
@@ -131,11 +139,13 @@ onUnmounted(() => {
       :subtitle="subtitle"
       :taskbar-enabled="config?.ui.taskbar_enabled ?? true"
       :floating-enabled="config?.ui.floating_bar_enabled ?? false"
+      :pinned="pinned"
       :refresh-cooldown-secs="state?.manual_refresh_cooldown_secs ?? 0"
       :is-refreshing="state?.is_refreshing ?? false"
       @refresh="handleRefresh"
       @toggle-taskbar="handleToggleTaskbar"
       @toggle-floating="handleToggleFloating"
+      @toggle-pin="handleTogglePin"
       @open-settings="showSettings = true"
     />
 
