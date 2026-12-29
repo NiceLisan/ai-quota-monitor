@@ -3,8 +3,8 @@ pub mod codex;
 pub mod cursor;
 
 pub use antigravity::{
-    parse_antigravity_response, AntigravityEndpoint, AntigravityEndpointDiscoverer,
-    AntigravityProvider, SystemAntigravityDiscoverer,
+    parse_antigravity_response, parse_quota_summary_response, AntigravityEndpoint,
+    AntigravityEndpointDiscoverer, AntigravityProvider, SystemAntigravityDiscoverer,
 };
 pub use codex::{
     parse_codex_rate_limits, parse_codex_session_tail, CodexAnchorExecutor, CodexProvider,
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
-pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderCapabilities {

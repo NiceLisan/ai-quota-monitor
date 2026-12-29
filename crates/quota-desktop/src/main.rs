@@ -1034,12 +1034,15 @@ fn main() {
     let config = AppConfig::load_or_default(&paths.config_file).unwrap_or_default();
     let store = Arc::new(StateStore::open(&paths.db_file).expect("open sqlite state.db"));
 
-    let antigravity = Arc::new(AntigravityProvider::new(
-        config.providers.antigravity.enabled,
-        config.providers.antigravity.loopback_probe_enabled,
-        config.providers.antigravity.preferred_host,
-        Arc::new(SystemAntigravityDiscoverer),
-    ));
+    let antigravity = Arc::new(
+        AntigravityProvider::new(
+            config.providers.antigravity.enabled,
+            config.providers.antigravity.loopback_probe_enabled,
+            config.providers.antigravity.preferred_host,
+            Arc::new(SystemAntigravityDiscoverer),
+        )
+        .with_diag_log_path(paths.log_dir.join("antigravity-diag.json")),
+    );
     let codex_sessions = CodexProvider::default_host_sessions_dir();
     let codex = Arc::new(CodexProvider::new(
         codex_sessions.clone(),
