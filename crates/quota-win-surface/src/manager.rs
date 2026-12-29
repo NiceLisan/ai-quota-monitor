@@ -7,6 +7,7 @@ use crate::{SurfaceCommand, SurfaceConfig, SurfaceEvent};
 use quota_core::{MultiMonitorMode, ProviderId, TaskbarSummary};
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -29,15 +30,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    TranslateMessage, CREATESTRUCTW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, HWND_TOPMOST,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CREATESTRUCTW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNA, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    WINEVENT_OUTOFCONTEXT, WM_APP, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_APP_SYNC: u32 = WM_APP + 42;
@@ -71,7 +73,7 @@ impl SurfaceHandle {
     {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SurfaceCommand>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
-        let cb: Box<dyn Fn(SurfaceEvent) + Send + Sync> = Box::new(on_event);
+        let cb: Arc<dyn Fn(SurfaceEvent) + Send + Sync> = Arc::new(on_event);
 
         let thread = thread::Builder::new()
             .name("ai-quota-win-surface".to_string())
@@ -116,7 +118,6 @@ struct ThreadState {
     cfg: SurfaceConfig,
     summary: TaskbarSummary,
     cmd_rx: Receiver<SurfaceCommand>,
-    on_event: Box<dyn Fn(SurfaceEvent) + Send + Sync>,
     host_hwnd: HWND,
     taskbar_hwnd: HWND,
     secondary_hwnds: Vec<HWND>,
@@ -124,6 +125,10 @@ struct ThreadState {
     taskbar_created_msg: u32,
     last_render_minute: i64,
     last_taskbar_rect: Rect,
+    last_floating_rect: Rect,
+    taskbar_visible: bool,
+    floating_visible: bool,
+    taskbar_lbutton_down: bool,
     dragging: bool,
     drag_start_cursor: POINT,
     drag_start_rect: Rect,
@@ -131,9 +136,24 @@ struct ThreadState {
     dirty: bool,
 }
 
+type SurfaceEventCb = Arc<dyn Fn(SurfaceEvent) + Send + Sync>;
+
 thread_local! {
     static TLS_STATE: RefCell<Option<ThreadState>> = const { RefCell::new(None) };
-    static TLS_EVENT_CB_HWND: RefCell<isize> = const { RefCell::new(0) };
+    static TLS_ON_EVENT: RefCell<Option<SurfaceEventCb>> = const { RefCell::new(None) };
+}
+
+fn emit_event(ev: SurfaceEvent) {
+    let cb = TLS_ON_EVENT.with(|slot| slot.try_borrow().ok().and_then(|g| g.clone()));
+    if let Some(cb) = cb {
+        cb(ev);
+    }
+}
+
+fn request_async_sync(host_hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(host_hwnd, WM_APP_SYNC, WPARAM(0), LPARAM(0));
+    }
 }
 
 fn run_surface_thread(
@@ -141,7 +161,7 @@ fn run_surface_thread(
     initial_summary: TaskbarSummary,
     cmd_rx: Receiver<SurfaceCommand>,
     ready_tx: Sender<Result<isize, String>>,
-    on_event: Box<dyn Fn(SurfaceEvent) + Send + Sync>,
+    on_event: SurfaceEventCb,
 ) {
     let renderer = match SurfaceRenderer::new() {
         Ok(r) => r,
@@ -153,9 +173,16 @@ fn run_surface_thread(
 
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
-        register_class(hinst.into(), CLASS_HOST, host_wnd_proc);
-        register_class(hinst.into(), CLASS_TASKBAR, taskbar_wnd_proc);
-        register_class(hinst.into(), CLASS_FLOATING, floating_wnd_proc);
+        let hand_cursor = LoadCursorW(None, IDC_HAND).ok();
+        let arrow_cursor = LoadCursorW(None, IDC_ARROW).ok();
+        register_class(hinst.into(), CLASS_HOST, host_wnd_proc, None);
+        register_class(hinst.into(), CLASS_TASKBAR, taskbar_wnd_proc, hand_cursor);
+        register_class(
+            hinst.into(),
+            CLASS_FLOATING,
+            floating_wnd_proc,
+            arrow_cursor,
+        );
 
         let host_hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -210,7 +237,7 @@ fn run_surface_thread(
         .unwrap_or_default();
 
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
-        TLS_EVENT_CB_HWND.with(|slot| *slot.borrow_mut() = host_hwnd.0 as isize);
+        TLS_ON_EVENT.with(|slot| *slot.borrow_mut() = Some(on_event));
 
         let hook: HWINEVENTHOOK = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -235,7 +262,6 @@ fn run_surface_thread(
                 cfg: initial_cfg,
                 summary: initial_summary,
                 cmd_rx,
-                on_event,
                 host_hwnd,
                 taskbar_hwnd,
                 secondary_hwnds: Vec::new(),
@@ -243,6 +269,10 @@ fn run_surface_thread(
                 taskbar_created_msg,
                 last_render_minute: -1,
                 last_taskbar_rect: Rect::from_xywh(0, 0, 0, 0),
+                last_floating_rect: Rect::from_xywh(0, 0, 0, 0),
+                taskbar_visible: false,
+                floating_visible: false,
+                taskbar_lbutton_down: false,
                 dragging: false,
                 drag_start_cursor: POINT::default(),
                 drag_start_rect: Rect::from_xywh(0, 0, 0, 0),
@@ -252,8 +282,10 @@ fn run_surface_thread(
         });
 
         TLS_STATE.with(|slot| {
-            if let Some(st) = slot.borrow_mut().as_mut() {
-                refresh_all_surfaces(st, true);
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(st) = guard.as_mut() {
+                    refresh_all_surfaces(st, true);
+                }
             }
         });
 
@@ -269,6 +301,9 @@ fn run_surface_thread(
             let _ = UnhookWinEvent(hook);
         }
         let _ = KillTimer(host_hwnd, TIMER_HOUSEKEEPING_ID);
+        TLS_ON_EVENT.with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
         TLS_STATE.with(|slot| {
             if let Some(st) = slot.borrow_mut().take() {
                 for hwnd in st.secondary_hwnds {
@@ -290,10 +325,12 @@ unsafe fn register_class(
     hinst: windows::Win32::Foundation::HINSTANCE,
     name: PCWSTR,
     wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    cursor: Option<windows::Win32::UI::WindowsAndMessaging::HCURSOR>,
 ) {
     let wc = WNDCLASSW {
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinst,
+        hCursor: cursor.unwrap_or_default(),
         lpszClassName: name,
         ..Default::default()
     };
@@ -313,14 +350,20 @@ unsafe extern "system" fn foreground_event_proc(
         return;
     }
     let provider = detect_provider_from_hwnd(hwnd);
-    TLS_STATE.with(|slot| {
-        if let Some(st) = slot.borrow_mut().as_mut() {
-            if st.last_fg_provider != provider {
-                st.last_fg_provider = provider;
-                (st.on_event)(SurfaceEvent::ForegroundProviderChanged(provider));
+    let changed = TLS_STATE.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                if st.last_fg_provider != provider {
+                    st.last_fg_provider = provider;
+                    return true;
+                }
             }
         }
+        false
     });
+    if changed {
+        emit_event(SurfaceEvent::ForegroundProviderChanged(provider));
+    }
 }
 
 unsafe fn detect_provider_from_hwnd(hwnd: HWND) -> Option<ProviderId> {
@@ -364,24 +407,26 @@ unsafe extern "system" fn host_wnd_proc(
     if msg == WM_APP_SYNC {
         let mut should_quit = false;
         TLS_STATE.with(|slot| {
-            if let Some(st) = slot.borrow_mut().as_mut() {
-                while let Ok(cmd) = st.cmd_rx.try_recv() {
-                    match cmd {
-                        SurfaceCommand::UpdateSummary(s) => {
-                            st.summary = s;
-                            st.dirty = true;
-                        }
-                        SurfaceCommand::UpdateConfig(c) => {
-                            st.cfg = c;
-                            st.dirty = true;
-                        }
-                        SurfaceCommand::Shutdown => {
-                            should_quit = true;
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(st) = guard.as_mut() {
+                    while let Ok(cmd) = st.cmd_rx.try_recv() {
+                        match cmd {
+                            SurfaceCommand::UpdateSummary(s) => {
+                                st.summary = s;
+                                st.dirty = true;
+                            }
+                            SurfaceCommand::UpdateConfig(c) => {
+                                st.cfg = c;
+                                st.dirty = true;
+                            }
+                            SurfaceCommand::Shutdown => {
+                                should_quit = true;
+                            }
                         }
                     }
-                }
-                if !should_quit {
-                    refresh_all_surfaces(st, true);
+                    if !should_quit {
+                        refresh_all_surfaces(st, false);
+                    }
                 }
             }
         });
@@ -393,8 +438,10 @@ unsafe extern "system" fn host_wnd_proc(
 
     if msg == WM_TIMER && wparam.0 == TIMER_HOUSEKEEPING_ID {
         TLS_STATE.with(|slot| {
-            if let Some(st) = slot.borrow_mut().as_mut() {
-                refresh_all_surfaces(st, false);
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(st) = guard.as_mut() {
+                    refresh_all_surfaces(st, false);
+                }
             }
         });
         return LRESULT(0);
@@ -403,38 +450,42 @@ unsafe extern "system" fn host_wnd_proc(
     if msg == WM_POWERBROADCAST {
         let code = wparam.0 as u32;
         if code == PBT_APMRESUMEAUTOMATIC || code == PBT_APMRESUMESUSPEND {
-            TLS_STATE.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
-                    (st.on_event)(SurfaceEvent::PowerResumed);
-                }
-            });
+            emit_event(SurfaceEvent::PowerResumed);
         }
         return LRESULT(1);
     }
 
     if msg == WM_SETTINGCHANGE {
-        TLS_STATE.with(|slot| {
-            if let Some(st) = slot.borrow_mut().as_mut() {
-                (st.on_event)(SurfaceEvent::ThemeChanged);
-                st.dirty = true;
-                refresh_all_surfaces(st, true);
+        emit_event(SurfaceEvent::ThemeChanged);
+        let host = TLS_STATE.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(st) = guard.as_mut() {
+                    st.dirty = true;
+                    return Some(st.host_hwnd);
+                }
             }
+            None
         });
+        if let Some(h) = host {
+            request_async_sync(h);
+        }
         return LRESULT(0);
     }
 
-    let is_taskbar_created = TLS_STATE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|st| st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg)
-    });
-    if is_taskbar_created {
-        TLS_STATE.with(|slot| {
-            if let Some(st) = slot.borrow_mut().as_mut() {
-                st.dirty = true;
-                refresh_all_surfaces(st, true);
+    let created_host = TLS_STATE.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
+                    st.dirty = true;
+                    st.taskbar_visible = false;
+                    return Some(st.host_hwnd);
+                }
             }
-        });
+        }
+        None
+    });
+    if let Some(h) = created_host {
+        request_async_sync(h);
         return LRESULT(0);
     }
 
@@ -457,21 +508,46 @@ unsafe extern "system" fn taskbar_wnd_proc(
             let _ = &*(lparam.0 as *const CREATESTRUCTW);
             LRESULT(0)
         }
-        WM_LBUTTONUP => {
-            let mut r = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut r);
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+                let _ = SetCursor(cur);
+            }
+            LRESULT(1)
+        }
+        WM_LBUTTONDOWN => {
             TLS_STATE.with(|slot| {
-                if let Some(st) = slot.borrow().as_ref() {
-                    (st.on_event)(SurfaceEvent::TogglePopup {
-                        anchor_rect: Rect {
-                            left: r.left,
-                            top: r.top,
-                            right: r.right,
-                            bottom: r.bottom,
-                        },
-                    });
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        st.taskbar_lbutton_down = true;
+                    }
                 }
             });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let should_toggle = TLS_STATE.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        let was_down = st.taskbar_lbutton_down;
+                        st.taskbar_lbutton_down = false;
+                        return was_down;
+                    }
+                }
+                false
+            });
+            if should_toggle {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                emit_event(SurfaceEvent::TogglePopup {
+                    anchor_rect: Rect {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                    },
+                });
+            }
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -479,12 +555,18 @@ unsafe extern "system" fn taskbar_wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            TLS_STATE.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
-                    st.dirty = true;
-                    refresh_all_surfaces(st, true);
+            let host = TLS_STATE.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        st.dirty = true;
+                        return Some(st.host_hwnd);
+                    }
                 }
+                None
             });
+            if let Some(h) = host {
+                request_async_sync(h);
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -498,24 +580,49 @@ unsafe extern "system" fn floating_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            let (dragging, locked) = TLS_STATE.with(|slot| {
+                slot.try_borrow()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref()
+                            .map(|st| (st.dragging, st.cfg.floating_bar_locked))
+                    })
+                    .unwrap_or((false, false))
+            });
+            let cursor_id = if dragging {
+                IDC_SIZEALL
+            } else if locked {
+                IDC_ARROW
+            } else {
+                IDC_HAND
+            };
+            if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                let _ = SetCursor(cur);
+            }
+            LRESULT(1)
+        }
         WM_LBUTTONDOWN => {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let mut r = RECT::default();
             let _ = GetWindowRect(hwnd, &mut r);
             TLS_STATE.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
-                    let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-                    if !st.cfg.floating_bar_locked || alt_down {
-                        st.dragging = true;
-                        st.drag_start_cursor = pt;
-                        st.drag_start_rect = Rect {
-                            left: r.left,
-                            top: r.top,
-                            right: r.right,
-                            bottom: r.bottom,
-                        };
-                        SetCapture(hwnd);
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                        if !st.cfg.floating_bar_locked || alt_down {
+                            st.dragging = true;
+                            st.drag_start_cursor = pt;
+                            st.drag_start_rect = Rect {
+                                left: r.left,
+                                top: r.top,
+                                right: r.right,
+                                bottom: r.bottom,
+                            };
+                            SetCapture(hwnd);
+                        }
                     }
                 }
             });
@@ -523,21 +630,23 @@ unsafe extern "system" fn floating_wnd_proc(
         }
         WM_MOUSEMOVE => {
             TLS_STATE.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
-                    if st.dragging {
-                        let mut pt = POINT::default();
-                        let _ = GetCursorPos(&mut pt);
-                        let dx = pt.x - st.drag_start_cursor.x;
-                        let dy = pt.y - st.drag_start_cursor.y;
-                        let _ = SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
-                            st.drag_start_rect.left + dx,
-                            st.drag_start_rect.top + dy,
-                            0,
-                            0,
-                            SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
-                        );
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        if st.dragging {
+                            let mut pt = POINT::default();
+                            let _ = GetCursorPos(&mut pt);
+                            let dx = pt.x - st.drag_start_cursor.x;
+                            let dy = pt.y - st.drag_start_cursor.y;
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_TOPMOST,
+                                st.drag_start_rect.left + dx,
+                                st.drag_start_rect.top + dy,
+                                0,
+                                0,
+                                SWP_NOACTIVATE | SWP_NOSIZE,
+                            );
+                        }
                     }
                 }
             });
@@ -546,59 +655,54 @@ unsafe extern "system" fn floating_wnd_proc(
         WM_LBUTTONUP => {
             let mut snapped_norm = None;
             TLS_STATE.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
-                    if st.dragging {
-                        st.dragging = false;
-                        let _ = ReleaseCapture();
-                        let mut r = RECT::default();
-                        let _ = GetWindowRect(hwnd, &mut r);
-                        let cur = Rect {
-                            left: r.left,
-                            top: r.top,
-                            right: r.right,
-                            bottom: r.bottom,
-                        };
-                        let wa = monitor_work_area(hwnd);
-                        let snapped = snap_to_edges(cur, wa, 12, 8);
-                        let _ = SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
-                            snapped.left,
-                            snapped.top,
-                            0,
-                            0,
-                            SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
-                        );
-                        let (nx, ny) = normalize_floating_pos(snapped, wa);
-                        st.cfg.floating_bar_norm_x = nx;
-                        st.cfg.floating_bar_norm_y = ny;
-                        snapped_norm = Some((nx, ny));
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        if st.dragging {
+                            st.dragging = false;
+                            let _ = ReleaseCapture();
+                            let mut r = RECT::default();
+                            let _ = GetWindowRect(hwnd, &mut r);
+                            let cur = Rect {
+                                left: r.left,
+                                top: r.top,
+                                right: r.right,
+                                bottom: r.bottom,
+                            };
+                            let wa = monitor_work_area(hwnd);
+                            let snapped = snap_to_edges(cur, wa, 12, 8);
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_TOPMOST,
+                                snapped.left,
+                                snapped.top,
+                                0,
+                                0,
+                                SWP_NOACTIVATE | SWP_NOSIZE,
+                            );
+                            let (nx, ny) = normalize_floating_pos(snapped, wa);
+                            st.cfg.floating_bar_norm_x = nx;
+                            st.cfg.floating_bar_norm_y = ny;
+                            st.last_floating_rect = snapped;
+                            snapped_norm = Some((nx, ny));
+                        }
                     }
                 }
             });
             if let Some((norm_x, norm_y)) = snapped_norm {
-                TLS_STATE.with(|slot| {
-                    if let Some(st) = slot.borrow().as_ref() {
-                        (st.on_event)(SurfaceEvent::FloatingPositionChanged { norm_x, norm_y });
-                    }
-                });
+                emit_event(SurfaceEvent::FloatingPositionChanged { norm_x, norm_y });
             }
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
             let mut r = RECT::default();
             let _ = GetWindowRect(hwnd, &mut r);
-            TLS_STATE.with(|slot| {
-                if let Some(st) = slot.borrow().as_ref() {
-                    (st.on_event)(SurfaceEvent::OpenPopup {
-                        anchor_rect: Rect {
-                            left: r.left,
-                            top: r.top,
-                            right: r.right,
-                            bottom: r.bottom,
-                        },
-                    });
-                }
+            emit_event(SurfaceEvent::OpenPopup {
+                anchor_rect: Rect {
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                },
             });
             LRESULT(0)
         }
@@ -607,12 +711,18 @@ unsafe extern "system" fn floating_wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            TLS_STATE.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
-                    st.dirty = true;
-                    refresh_all_surfaces(st, true);
+            let host = TLS_STATE.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        st.dirty = true;
+                        return Some(st.host_hwnd);
+                    }
                 }
+                None
             });
+            if let Some(h) = host {
+                request_async_sync(h);
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -624,9 +734,12 @@ unsafe fn show_context_menu(hwnd: HWND) {
         return;
     };
     let (floating_on, kill_on) = TLS_STATE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|st| (st.cfg.floating_bar_enabled, st.cfg.kill_switch_active))
+        slot.try_borrow()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|st| (st.cfg.floating_bar_enabled, st.cfg.kill_switch_active))
+            })
             .unwrap_or((false, false))
     });
 
@@ -680,20 +793,16 @@ unsafe fn show_context_menu(hwnd: HWND) {
         bottom: r.bottom,
     };
 
-    TLS_STATE.with(|slot| {
-        if let Some(st) = slot.borrow().as_ref() {
-            match cmd.0 as usize {
-                MENU_OPEN_PANEL => (st.on_event)(SurfaceEvent::OpenPopup {
-                    anchor_rect: anchor,
-                }),
-                MENU_REFRESH => (st.on_event)(SurfaceEvent::RefreshRequested),
-                MENU_TOGGLE_FLOATING => (st.on_event)(SurfaceEvent::ToggleFloatingBar),
-                MENU_TOGGLE_KILL_SWITCH => (st.on_event)(SurfaceEvent::ToggleKillSwitch),
-                MENU_QUIT => (st.on_event)(SurfaceEvent::QuitRequested),
-                _ => {}
-            }
-        }
-    });
+    match cmd.0 as usize {
+        MENU_OPEN_PANEL => emit_event(SurfaceEvent::OpenPopup {
+            anchor_rect: anchor,
+        }),
+        MENU_REFRESH => emit_event(SurfaceEvent::RefreshRequested),
+        MENU_TOGGLE_FLOATING => emit_event(SurfaceEvent::ToggleFloatingBar),
+        MENU_TOGGLE_KILL_SWITCH => emit_event(SurfaceEvent::ToggleKillSwitch),
+        MENU_QUIT => emit_event(SurfaceEvent::QuitRequested),
+        _ => {}
+    }
 }
 
 unsafe fn refresh_all_surfaces(st: &mut ThreadState, force_redraw: bool) {
@@ -746,7 +855,8 @@ unsafe fn refresh_all_surfaces(st: &mut ThreadState, force_redraw: bool) {
                     dpi_scale_px(8.0, dpi),
                 );
                 let moved = target != st.last_taskbar_rect;
-                if need_redraw || moved {
+                let became_visible = !st.taskbar_visible;
+                if need_redraw || moved || became_visible {
                     let _ = st.renderer.render_layered(
                         st.taskbar_hwnd,
                         target.left,
@@ -760,27 +870,41 @@ unsafe fn refresh_all_surfaces(st: &mut ThreadState, force_redraw: bool) {
                         now_utc,
                     );
                     st.last_taskbar_rect = target;
+                    let _ = SetWindowPos(
+                        st.taskbar_hwnd,
+                        HWND_TOPMOST,
+                        target.left,
+                        target.top,
+                        target.width(),
+                        target.height(),
+                        SWP_NOACTIVATE,
+                    );
                 }
-                let _ = ShowWindow(st.taskbar_hwnd, SW_SHOWNA);
-                let _ = SetWindowPos(
-                    st.taskbar_hwnd,
-                    HWND_TOPMOST,
-                    target.left,
-                    target.top,
-                    target.width(),
-                    target.height(),
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
+                if became_visible {
+                    let _ = ShowWindow(st.taskbar_hwnd, SW_SHOWNA);
+                    st.taskbar_visible = true;
+                } else if GetForegroundWindow() == shell_tray {
+                    let _ = SetWindowPos(
+                        st.taskbar_hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
             }
         }
-    } else {
+    } else if st.taskbar_visible {
         let _ = ShowWindow(st.taskbar_hwnd, SW_HIDE);
+        st.taskbar_visible = false;
     }
 
     // 2. Optional secondary monitor taskbars
     sync_secondary_taskbars(st, fullscreen, need_redraw, now_utc);
 
-    // 3. Floating Bar Pill (also serves as fallback if taskbar disabled? No, respects explicit toggle)
+    // 3. Floating Bar Pill
     if st.cfg.floating_bar_enabled && (!fullscreen || !st.cfg.floating_bar_hide_on_fullscreen) {
         if !st.dragging {
             let ex_style = GetWindowLongPtrW(st.floating_hwnd, GWL_EXSTYLE);
@@ -805,7 +929,9 @@ unsafe fn refresh_all_surfaces(st: &mut ThreadState, force_redraw: bool) {
                 fw,
                 fh,
             );
-            if need_redraw {
+            let moved = target != st.last_floating_rect;
+            let became_visible = !st.floating_visible;
+            if need_redraw || moved || became_visible {
                 let _ = st.renderer.render_layered(
                     st.floating_hwnd,
                     target.left,
@@ -818,20 +944,25 @@ unsafe fn refresh_all_surfaces(st: &mut ThreadState, force_redraw: bool) {
                     &st.cfg,
                     now_utc,
                 );
+                st.last_floating_rect = target;
+                let _ = SetWindowPos(
+                    st.floating_hwnd,
+                    HWND_TOPMOST,
+                    target.left,
+                    target.top,
+                    target.width(),
+                    target.height(),
+                    SWP_NOACTIVATE,
+                );
             }
-            let _ = ShowWindow(st.floating_hwnd, SW_SHOWNA);
-            let _ = SetWindowPos(
-                st.floating_hwnd,
-                HWND_TOPMOST,
-                target.left,
-                target.top,
-                target.width(),
-                target.height(),
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            if became_visible {
+                let _ = ShowWindow(st.floating_hwnd, SW_SHOWNA);
+                st.floating_visible = true;
+            }
         }
-    } else {
+    } else if st.floating_visible {
         let _ = ShowWindow(st.floating_hwnd, SW_HIDE);
+        st.floating_visible = false;
     }
 
     if need_redraw {
@@ -923,17 +1054,17 @@ unsafe fn sync_secondary_taskbars(
                 &st.cfg,
                 now_utc,
             );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                target.left,
+                target.top,
+                target.width(),
+                target.height(),
+                SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
         }
-        let _ = ShowWindow(hwnd, SW_SHOWNA);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            target.left,
-            target.top,
-            target.width(),
-            target.height(),
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
     }
 }
 

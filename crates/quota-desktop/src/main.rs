@@ -1141,10 +1141,16 @@ fn main() {
                         initial_summary.clone(),
                         move |ev| match ev {
                             SurfaceEvent::TogglePopup { anchor_rect } => {
-                                toggle_or_open_popup(&app_ev, Some(anchor_rect), false);
+                                let app_c = app_ev.clone();
+                                let _ = app_ev.run_on_main_thread(move || {
+                                    toggle_or_open_popup(&app_c, Some(anchor_rect), false);
+                                });
                             }
                             SurfaceEvent::OpenPopup { anchor_rect } => {
-                                toggle_or_open_popup(&app_ev, Some(anchor_rect), true);
+                                let app_c = app_ev.clone();
+                                let _ = app_ev.run_on_main_thread(move || {
+                                    toggle_or_open_popup(&app_c, Some(anchor_rect), true);
+                                });
                             }
                             SurfaceEvent::RefreshRequested => rt_ev.refresh_notify.notify_waiters(),
                             SurfaceEvent::ToggleFloatingBar => {
@@ -1214,7 +1220,10 @@ fn main() {
                             }
                             SurfaceEvent::QuitRequested => {
                                 rt_ev.allow_exit.store(true, Ordering::SeqCst);
-                                app_ev.exit(0);
+                                let app_c = app_ev.clone();
+                                let _ = app_ev.run_on_main_thread(move || {
+                                    app_c.exit(0);
+                                });
                             }
                         },
                     ) {
